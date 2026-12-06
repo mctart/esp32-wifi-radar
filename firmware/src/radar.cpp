@@ -1,25 +1,34 @@
-// Wi-Fi radar: senses movement in a room through the Wi-Fi links between the CoreS3 and your
-// own routers and hotspot, without connecting to any of them, so it needs no passwords.
+// Wi-Fi radar, serial-only version for a plain ESP32 (no screen, no touch).
 //
-// On first start it lists the networks in range: tap your own (up to 4) and Start. The
-// choice is kept, and the Networks button changes it. Then, for each network in turn for
-// 200 ms: tune to its channel and send
-// its router a small frame every few milliseconds (a probe request addressed to it). The
-// router acknowledges each one at once, and each acknowledgement carries channel state
-// information (CSI): how strongly each Wi-Fi sub-carrier arrived. A person moving anywhere
-// near one of those paths changes it. Each path learns its own still level, and the screen
-// says "I see you!" when any path is well above it.
+// Senses movement in a room through the Wi-Fi links between this board and your own routers,
+// without connecting to any of them, so it needs no password. For each router in turn for
+// 200 ms: tune to its channel and send it a small frame every few milliseconds. The router
+// acknowledges each one, and each acknowledgement carries channel state information (CSI).
+// A person moving near the path between board and router changes it. Each path learns its
+// own still level; the LED lights and the serial log says MOVEMENT when any path is well
+// above it.
 //
-// Recalibrate: keep still for 3 s while it learns the quiet level. Serial: "log" turns on
-// a line every 100 ms; "shot" saves the screen; "tap X Y" touches the screen there;
-// "test" runs a cued still/walk test.
-#include <M5Unified.h>
+// Every router (access point) broadcasting NETWORK_NAME on 2.4 GHz is used, up to MAXP.
+//
+// On start-up, and after "recal", there is a 10 second countdown (so you can leave the
+// room), then 3 seconds of calibration: keep still while it learns the quiet level.
+//
+// Serial commands (115200 baud, end with Enter):
+//   log    turn the 100 ms log lines on/off
+//   recal  10 s countdown, then recalibrate
+//   test   cued still/walk test
+#include <Arduino.h>
 #include <WiFi.h>
-#include <Preferences.h>
+#include <math.h>
 #include "esp_wifi.h"
 
-enum { SUB = 64, MAXP = 4, HIST = 120 };
-static const uint32_t DWELL_MS = 200, SETTLE_MS = 15, POKE_MS = 15, WINDOW_MS = 2000;   // 15 ms: ~20 readings a second a path, light on shared Wi-Fi
+#define NETWORK_NAME "home"                 // your Wi-Fi network name (2.4 GHz)
+#define LED_PIN 2                           // onboard LED on most ESP32 dev boards
+
+enum { SUB = 64, MAXP = 4, HIST = 40 };
+static const uint32_t DWELL_MS = 200, SETTLE_MS = 15, POKE_MS = 15, WINDOW_MS = 2000;
+static const uint32_t COUNTDOWN_MS = 10000;
+static const int CALIB_SAMPLES = 30;        // 100 ms each: 3 s
 
 struct Path {
   char name[33];
@@ -97,6 +106,7 @@ static void hopTask(void *) {
 static float movement(int p, int *n) {
   static float r[HIST][SUB];
   static uint32_t at[HIST];
+  static int idx[HIST];
   int filled;
   portENTER_CRITICAL(&lock);
   filled = path[p].filled;
@@ -104,7 +114,6 @@ static float movement(int p, int *n) {
   memcpy(at, path[p].at, sizeof at);
   portEXIT_CRITICAL(&lock);
   uint32_t now = millis();
-  static int idx[HIST];
   int m = 0;
   for (int i = 0; i < filled; i++) if (now - at[i] < WINDOW_MS) idx[m++] = i;
   *n = m;
@@ -125,77 +134,6 @@ static float movement(int p, int *n) {
 
 static float threshold(const Path &p) { return p.baseline + fmaxf(1.5f, 0.5f * p.baseline); }
 
-// ---- screen ------------------------------------------------------------------------------
-static int W, H;
-static const int TOP_H = 44, STATE_Y = 50, STATE_H = 62, ROWS_Y = 124, ROW_H = 34;
-
-static void drawTop(const char *l1, const char *l2, uint16_t bg) {
-  M5.Display.fillRect(0, 0, W, TOP_H, bg);
-  M5.Display.setTextColor(TFT_WHITE, bg);
-  M5.Display.setTextDatum(top_left);
-  M5.Display.setFont(&fonts::FreeSansBold9pt7b);
-  M5.Display.drawString(l1, 8, 4);
-  M5.Display.setFont(&fonts::Font2);
-  M5.Display.drawString(l2, 8, 25);
-}
-
-static void drawState(const char *text, uint16_t bg) {
-  static const char *last;
-  static uint16_t lastBg;
-  if (text == last && bg == lastBg) return;
-  last = text;
-  lastBg = bg;
-  M5.Display.fillRoundRect(6, STATE_Y, W - 12, STATE_H, 10, bg);
-  M5.Display.setTextColor(TFT_WHITE, bg);
-  M5.Display.setTextDatum(middle_center);
-  M5.Display.setFont(&fonts::FreeSansBold18pt7b);
-  M5.Display.drawString(text, W / 2, STATE_Y + STATE_H / 2);
-}
-
-// One row per path: its name, and a bar of its movement against its own threshold (the
-// white mark), red when over.
-static void drawPath(int i, float m, bool calibrating) {
-  // Drawn in place (the label once, then the bar's two parts), so nothing flickers.
-  static bool labelled[MAXP];
-  int y = ROWS_Y + i * ROW_H;
-  if (!labelled[i]) {
-    labelled[i] = true;
-    M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    M5.Display.setTextDatum(top_left);
-    M5.Display.setFont(&fonts::Font2);
-    char s[48];
-    snprintf(s, sizeof s, "%s (ch %d)", path[i].name, path[i].channel);
-    M5.Display.drawString(s, 8, y);
-  }
-  int bx = 8, bw = W - 16, by = y + 17, bh = 12;
-  M5.Display.drawRect(bx, by, bw, bh, TFT_DARKGREY);
-  float thr = threshold(path[i]), full = calibrating ? 10 : 2 * thr;
-  int w = m < 0 ? 0 : (int)(fminf(m / full, 1) * (bw - 2));
-  M5.Display.fillRect(bx + 1, by + 1, w, bh - 2, calibrating ? TFT_DARKGREY : m > thr ? TFT_RED : TFT_GREEN);
-  M5.Display.fillRect(bx + 1 + w, by + 1, bw - 2 - w, bh - 2, TFT_BLACK);
-  if (!calibrating) M5.Display.drawFastVLine(bx + bw / 2, by + 1, bh - 2, TFT_WHITE);
-}
-
-// Two buttons along the bottom of the radar screen.
-static const int BTN_Y = 272, BTN_H = 42;
-static void drawButton(int x, int w, const char *label, uint16_t bg) {
-  M5.Display.fillRoundRect(x, BTN_Y, w, BTN_H, 8, bg);
-  M5.Display.setTextColor(TFT_WHITE, bg);
-  M5.Display.setTextDatum(middle_center);
-  M5.Display.setFont(&fonts::FreeSansBold9pt7b);
-  M5.Display.drawString(label, x + w / 2, BTN_Y + BTN_H / 2);
-}
-
-static void screenshot() {
-  static uint16_t row[320];
-  Serial.printf("SHOT %d %d\n", W, H);
-  for (int y = 0; y < H; y++) {
-    M5.Display.readRect(0, y, W, 1, row);
-    Serial.write((const uint8_t *)row, W * 2);
-  }
-  Serial.flush();
-}
-
 // ---- the cued test (serial "test") -----------------------------------------------------
 static const char *STEP[] = {"KEEP STILL", "WALK AROUND", "KEEP STILL", "WALK AROUND", "KEEP STILL"};
 static uint32_t testStart;
@@ -208,188 +146,75 @@ static const char *testStep() {
   return STEP[i];
 }
 
-// ---- main ----------------------------------------------------------------------------------
+// ---- calibration and countdown -------------------------------------------------------------
 static int calibN;                          // > 0 while learning the still level
-static const int CALIB_SAMPLES = 30;
+static uint32_t countdownEnd;               // non-zero while counting down to calibration
+static bool logging = true;                 // "log" toggles the line every 100 ms
+
+static void startCountdown() {
+  calibN = 0;
+  countdownEnd = millis() + COUNTDOWN_MS;
+}
 
 static void startCalibration() {
   calibN = 1;
   for (int i = 0; i < nPaths; i++) path[i].calibSum = 0;
 }
 
-// ---- input: touch, or serial commands for testing ----------------------------------------
-static int fakeX = -1, fakeY = -1;          // "tap X Y" over serial: a touch there
-static bool logging;                        // "log": a line every 100 ms, off by default
-
-// Serial commands, then the touch screen: returns true with the point if it was clicked.
-static bool clicked(int &x, int &y) {
+// ---- serial commands ---------------------------------------------------------------------
+static void handleSerial() {
   static char line[24];
   static int len;
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
       line[len] = 0;
-      if (!strcmp(line, "shot")) screenshot();
       if (!strcmp(line, "test")) testStart = millis();
-      if (!strcmp(line, "log")) logging = !logging;
-      if (!strncmp(line, "tap ", 4)) sscanf(line + 4, "%d %d", &fakeX, &fakeY);
+      else if (!strcmp(line, "log")) logging = !logging;
+      else if (!strcmp(line, "recal")) startCountdown();
+      else if (len) Serial.println("commands: log, recal, test");
       len = 0;
     } else if (len < 23) line[len++] = c;
   }
-  M5.update();
-  if (fakeX >= 0) { x = fakeX; y = fakeY; fakeX = -1; return true; }
-  auto t = M5.Touch.getDetail();
-  if (!t.wasClicked()) return false;
-  x = t.x;
-  y = t.y;
-  return true;
 }
 
-// ---- choosing the networks: on the screen, kept in flash ----------------------------------
-static Preferences prefs;
-static char saved[MAXP][33];
-static int nSaved;
-
-static void loadSaved() {
-  prefs.begin("radar", true);
-  nSaved = min((int)prefs.getUChar("n", 0), (int)MAXP);
-  for (int i = 0; i < nSaved; i++) prefs.getString(("s" + String(i)).c_str(), saved[i], sizeof saved[i]);
-  prefs.end();
-}
-
-static void save() {
-  prefs.begin("radar", false);
-  prefs.putUChar("n", nSaved);
-  for (int i = 0; i < nSaved; i++) prefs.putString(("s" + String(i)).c_str(), saved[i]);
-  prefs.end();
-}
-
-// The networks in range: 2.4 GHz, named, one entry per name (the strongest), strongest first.
-struct Seen { char name[33]; uint8_t bssid[6]; int channel, rssi; };
-enum { MAXSEEN = 7 };
-static Seen seen[MAXSEEN];
-static int nSeen;
-
-static void scan() {
-  nSeen = 0;
+// ---- finding the routers ---------------------------------------------------------------
+// Every 2.4 GHz access point called NETWORK_NAME, strongest first, up to MAXP.
+static bool findPaths() {
+  nPaths = 0;
   int n = WiFi.scanNetworks(false, true);
-  for (int i = 0; i < n && nSeen < MAXSEEN; i++) {          // results come strongest first
-    String name = WiFi.SSID(i);
-    if (!name.length() || WiFi.channel(i) > 14) continue;
-    bool dup = false;
-    for (int j = 0; j < nSeen; j++) dup |= name == seen[j].name;
-    if (dup) continue;
-    Seen &x = seen[nSeen++];
-    strlcpy(x.name, name.c_str(), sizeof x.name);
-    memcpy(x.bssid, WiFi.BSSID(i), 6);
-    x.channel = WiFi.channel(i);
-    x.rssi = WiFi.RSSI(i);
+  for (int i = 0; i < n && nPaths < MAXP; i++) {
+    if (WiFi.channel(i) > 14 || WiFi.SSID(i) != NETWORK_NAME) continue;
+    Path &p = path[nPaths];
+    strlcpy(p.name, NETWORK_NAME, sizeof p.name);
+    memcpy(p.bssid, WiFi.BSSID(i), 6);
+    p.channel = WiFi.channel(i);
+    Serial.printf("path %d: %s ch %d %d dBm\n", nPaths, p.name, p.channel, (int)WiFi.RSSI(i));
+    nPaths++;
+  }
+  if (!nPaths) {
+    Serial.printf("Network '%s' not found on 2.4 GHz. Networks I can see:\n", NETWORK_NAME);
+    for (int i = 0; i < n; i++)
+      if (WiFi.channel(i) <= 14 && WiFi.SSID(i).length())
+        Serial.printf("  '%s' ch %d %d dBm\n", WiFi.SSID(i).c_str(), (int)WiFi.channel(i), (int)WiFi.RSSI(i));
   }
   WiFi.scanDelete();
-}
-
-static bool isSaved(const char *name) {
-  for (int i = 0; i < nSaved; i++) if (!strcmp(saved[i], name)) return true;
-  return false;
-}
-
-// Tap your own networks, then Start: the choice is saved and the CoreS3 restarts into the
-// radar. Never returns.
-static void pickNetworks() {
-  const int ROW_Y = 48, ROW = 31;
-  for (;;) {
-    M5.Display.fillScreen(TFT_BLACK);
-    drawTop("Pick your networks", "Only ones you own. Up to 4.", TFT_NAVY);
-    M5.Display.setTextDatum(middle_center);
-    M5.Display.setFont(&fonts::Font2);
-    M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    M5.Display.drawString("Scanning...", W / 2, 150);
-    scan();
-    bool on[MAXSEEN];
-    for (int i = 0; i < nSeen; i++) on[i] = isSaved(seen[i].name);
-    bool redraw = true, rescan = false;
-    while (!rescan) {
-      int count = 0;
-      for (int i = 0; i < nSeen; i++) count += on[i];
-      if (redraw) {
-        redraw = false;
-        M5.Display.fillRect(0, ROW_Y, W, BTN_Y - ROW_Y, TFT_BLACK);
-        if (!nSeen) {
-          M5.Display.setTextDatum(middle_center);
-          M5.Display.drawString("No 2.4 GHz networks found", W / 2, 150);
-        }
-        for (int i = 0; i < nSeen; i++) {
-          int y = ROW_Y + i * ROW;
-          M5.Display.fillRoundRect(6, y, W - 12, ROW - 4, 6, on[i] ? TFT_DARKGREEN : 0x2104);
-          M5.Display.setTextColor(TFT_WHITE, on[i] ? TFT_DARKGREEN : 0x2104);
-          M5.Display.setTextDatum(middle_left);
-          M5.Display.setFont(&fonts::Font2);
-          String name = seen[i].name;                 // trimmed to leave room for the numbers
-          while (name.length() > 1 && M5.Display.textWidth(name) > W - 120) name.remove(name.length() - 1);
-          M5.Display.drawString(name, 14, y + (ROW - 4) / 2);
-          char s[24];
-          snprintf(s, sizeof s, "ch %d  %d dBm", seen[i].channel, seen[i].rssi);
-          M5.Display.setTextDatum(middle_right);
-          M5.Display.drawString(s, W - 14, y + (ROW - 4) / 2);
-        }
-        char s[16];
-        snprintf(s, sizeof s, "Start (%d)", count);
-        drawButton(6, W / 2 - 9, "Rescan", TFT_DARKGREY);
-        drawButton(W / 2 + 3, W / 2 - 9, s, count ? TFT_DARKCYAN : TFT_DARKGREY);
-      }
-      int tx, ty;
-      if (!clicked(tx, ty)) { delay(10); continue; }
-      if (ty >= BTN_Y) {
-        if (tx < W / 2) rescan = true;
-        else if (count) {
-          nSaved = 0;
-          for (int i = 0; i < nSeen; i++) if (on[i]) strlcpy(saved[nSaved++], seen[i].name, 33);
-          save();
-          ESP.restart();
-        }
-      } else {
-        int i = (ty - ROW_Y) / ROW;
-        if (ty >= ROW_Y && i < nSeen && (on[i] || count < MAXP)) { on[i] = !on[i]; redraw = true; }
-      }
-    }
-  }
-}
-
-// The saved networks that are in range now. All missing: none.
-static void findPaths() {
-  for (int attempt = 0; attempt < 3 && nPaths < nSaved; attempt++) {
-    drawTop("Wi-Fi radar", "Looking for your networks...", TFT_NAVY);
-    scan();
-    nPaths = 0;
-    for (int w = 0; w < nSaved; w++)
-      for (int i = 0; i < nSeen; i++)
-        if (!strcmp(seen[i].name, saved[w])) {
-          Path &p = path[nPaths++];
-          strlcpy(p.name, saved[w], sizeof p.name);
-          memcpy(p.bssid, seen[i].bssid, 6);
-          p.channel = seen[i].channel;
-          Serial.printf("path %s: channel %d, %d dBm\n", p.name, p.channel, seen[i].rssi);
-          break;
-        }
-  }
+  return nPaths > 0;
 }
 
 void setup() {
-  M5.begin();
   Serial.begin(115200);
-  M5.Display.setRotation(1);                // portrait on the CoreS3, as the other demos
-  W = M5.Display.width();
-  H = M5.Display.height();
-  M5.Display.fillScreen(TFT_BLACK);
+  delay(300);
+  Serial.println("\nWi-Fi radar (serial only). Commands: log, recal, test");
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   esp_wifi_stop();                          // the raw frame rate is set while stopped
   esp_wifi_config_80211_tx_rate(WIFI_IF_STA, WIFI_PHY_RATE_6M);
   esp_wifi_start();
   delay(500);
-  loadSaved();
-  if (nSaved) findPaths();
-  if (!nPaths) pickNetworks();                // first start, or none of them in range
+  while (!findPaths()) delay(3000);         // keep looking until the network is in range
   wifi_csi_config_t c = {};
   c.lltf_en = true;
   c.channel_filter_en = false;
@@ -401,24 +226,31 @@ void setup() {
   esp_wifi_set_promiscuous_filter(&f);
   esp_wifi_set_promiscuous(true);
   xTaskCreatePinnedToCore(hopTask, "hop", 4096, NULL, 5, &hopHandle, 0);
-  char s[48];
-  snprintf(s, sizeof s, "%d Wi-Fi paths. No camera, no mic.", nPaths);
-  drawTop("Wi-Fi radar", s, TFT_NAVY);
-  drawButton(6, W / 2 - 9, "Recalibrate", TFT_DARKGREY);
-  drawButton(W / 2 + 3, W / 2 - 9, "Networks", TFT_DARKCYAN);
-  startCalibration();
+  Serial.printf("%d Wi-Fi path(s).\n", nPaths);
+  startCountdown();
 }
 
 void loop() {
-  int tx, ty;
-  if (clicked(tx, ty) && ty >= BTN_Y) {
-    if (tx < W / 2) startCalibration();
-    else {                                    // stop hopping and poking, then choose again
-      esp_wifi_set_promiscuous(false);
-      esp_wifi_set_csi(false);
-      vTaskDelete(hopHandle);
-      pickNetworks();
+  handleSerial();
+
+  // Countdown: the LED blinks, so you can get out of the way.
+  if (countdownEnd) {
+    int32_t left = (int32_t)(countdownEnd - millis());
+    if (left > 0) {
+      static int shown = -1;
+      int secs = (left + 999) / 1000;
+      if (secs != shown) {
+        shown = secs;
+        Serial.printf("Calibrating in %d s - leave the room and keep still...\n", secs);
+      }
+      //digitalWrite(LED_PIN, (millis() / 250) & 1);
+      digitalWrite(LED_PIN, (COUNTDOWN_MS - left) % 1000 < 150);
+      delay(10);
+      return;
     }
+    countdownEnd = 0;
+    Serial.println("Calibrating (3 s)...");
+    startCalibration();
   }
 
   static uint32_t last;
@@ -439,18 +271,25 @@ void loop() {
       else p.baseline += 0.005f * (m - p.baseline);
     }
     if (!calibN && p.lastOver && millis() - p.lastOver < 1500) seen = true;
-    drawPath(i, m, calibN);
-    o += snprintf(out + o, sizeof out - o, "  %d:%.1f/%.1f(%d)", i, m, calibN ? 0 : threshold(p), n);
+    if (o < (int)sizeof out)
+      o += snprintf(out + o, sizeof out - o, "  %d:%.1f/%.1f(%d)", i, m, calibN ? 0 : threshold(p), n);
   }
   if (calibN && ++calibN > CALIB_SAMPLES) {
     for (int i = 0; i < nPaths; i++) path[i].baseline = path[i].calibSum / (CALIB_SAMPLES - 5);
     calibN = 0;
+    Serial.println("Calibrated. Watching.");
   }
-  const char *state = calibN ? "Keep still..." : seen ? "I see you!" : "All quiet";
-  uint16_t bg = calibN ? TFT_DARKGREY : seen ? TFT_RED : TFT_DARKGREEN;
+
+  static bool wasSeen;
+  if (calibN) wasSeen = false;
+  else if (seen != wasSeen) {
+    wasSeen = seen;
+    Serial.println(seen ? ">>> MOVEMENT DETECTED" : "--- quiet");
+  }
+  digitalWrite(LED_PIN, seen ? HIGH : LOW);
+
   const char *step = testStep();
-  if (step) { state = step; bg = strstr(step, "WALK") ? TFT_ORANGE : TFT_BLUE; }
-  drawState(state, bg);
-  if (logging || testStart) Serial.printf("%s  state %s  step %s\n", out, calibN ? "calibrating" : seen ? "seen" : "quiet",
-                step ? step : "-");
+  if (logging || testStart)
+    Serial.printf("%s  state %s  step %s\n", out, calibN ? "calibrating" : seen ? "seen" : "quiet",
+                  step ? step : "-");
 }
